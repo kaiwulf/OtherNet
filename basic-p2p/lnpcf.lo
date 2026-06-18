@@ -1,0 +1,16 @@
+(* LNPCF - Linux Networking, Protocol, and Configuration Format *)
+(* .lo  file extension, in the fashion of .so for linked object *)
+(* influences: yaml, ini, linux config files, TOON, CVS, LISP *)
+
+[ip]
+    (addresses
+        127.0.0.1
+        93.4.11.12
+    )
+
+[mutables]
+    - 
+
+(for
+    steps 
+)

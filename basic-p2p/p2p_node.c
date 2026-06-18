@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <stdbool.h>
 
+#include "ini.h"
+
 /* TO-DO: Make these configurable environment variables */
 #define MAX_PEERS 1024
 #define BUFFER_SIZE 1024
@@ -25,12 +27,15 @@ typedef struct {
 
 typedef struct {
     char* ip;
+    char *network;
     unsigned int port;
     unsigned int node_id;
 } p2pconfig;
 
 static p2perr errmap[] = {
     {"envNoDocker", -3791, "no docker environment"},
+    {"envParseIniFail", -2345, "failed to parse ini file"},
+    {"envNoLoadIni", -2301, "failed to load ini file"},
     {NULL, 0, NULL},
     {"conNoPeers", 28, "no peers in the network"},
     {"conNoNet", 29, "no network connection"},
@@ -118,8 +123,14 @@ int main(int argc, char* argv[]) {
     // strcpy(g_node.ip, "127.0.0.1");
     if(argc - 1 == 0) {
         parse_peer_addrs(getenv("PEER_ADDRESSES"));
-    } else if(argc - 1 == 2) {
-        parse_peer_addrs(addrs);
+    } else if(argc - 1 == 1) {
+        /* pass filename of configuration file */
+        /* will eventually store config files in ~/.othernet/config/node.ini */
+        /* with a default configuration on install */
+        if(!load_config(argv[1])) {
+            perror("Failed to load configuration file\n");
+            exit(1);
+        }
     }
     printf("Node %d init'd, listening on port %d\n",
         g_node.node_id, g_node.port);
@@ -641,11 +652,36 @@ p2perr* errlook(const char* name) {
     return NULL;
 }
 
-static int load_config(void *user, const char* section, const int name, const int value) {
+int load_config(char * fn) {
+
+    p2pconfig pconfig;
+
+    if(ini_parse(fn, handler, &pconfig) < 0 ) {
+        printf("Can't load %s", fn);
+        return 1;
+    }
+    printf("Config loaded from '%s': ip=%s, network=%s, port=%d, node_id=%d",
+        pconfig.ip, pconfig.network, pconfig.port, pconfig.node_id);
+    return 0;
+}
+
+static int handler(void *user, const char* section, const int name, const int value) {
 
     p2pconfig* pconfig = (p2pconfig*)user 
 
-    #define match(s, n) strcmp(section, s) == 0 && strcmp(name, n) == 0 
+    #define match(s, n) strcmp(section, s) == 0 && strcmp(name, n) == 0
     
-    if(match())
+    if(match("ip", "address")) {
+        strncpy(pconfig->ip, value, sizeof(pconfig->ip));
+    } else if(match("network", "network")) {
+        strncpy(pconfig->network, value, sizeof(pconfig->network));
+    } else if(match("port", "port")) {
+        pconfig->port = atoi(value);
+    } else if(match("node", "id")) {
+        pconfig->node_id = atoi(value);
+    } else {
+        return 0;
+    }
+
+    return 1;
 }
