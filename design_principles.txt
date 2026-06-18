@@ -1,0 +1,15 @@
+Key Design Principles
+AppleTalk-Inspired Discovery: Like AppleTalk's NBP (Name Binding Protocol), nodes announce their presence and capabilities automatically. The scope system mimics AppleTalk's zones, allowing announcements to be limited to local clusters or propagated realm-wide.
+Redundant Message Storage: Messages destined for offline nodes are stored on multiple holding nodes to prevent data loss if a storage node fails. This mirrors FidoNet's hub system but adds modern failover capabilities.
+Dynamic Load Balancing: The system continuously monitors holding node capacity and redistributes messages to prevent any single node from becoming overwhelmed.
+Graceful Failure Handling: When nodes disconnect (either planned via GOODBYE messages or unplanned via timeout), their held messages are automatically redistributed to available nodes.
+Message Holding Strategy
+Priority-Based Queuing: CRASH priority messages get immediate delivery attempts even to apparently offline nodes. HOLD priority messages wait patiently for the destination to reconnect.
+Intelligent Retry Logic: Uses exponential backoff with jitter to avoid thundering herd problems when popular nodes reconnect.
+Geographic Optimization: Holding nodes are selected based on network proximity to the destination, reducing delivery latency when nodes reconnect.
+AppleTalk-Style Hot Swap Detection
+Immediate Presence Announcement: When nodes connect, they immediately announce their presence, triggering delivery of any queued messages.
+Scope-Limited Discovery: Like AppleTalk zones, discovery announcements can be limited to local clusters to reduce network chatter while still enabling broader discovery when needed.
+Capability Advertisement: Nodes advertise their current capabilities (storage space, processing power, etc.) allowing the network to make intelligent routing and storage decisions.
+Keepalive Mechanism: Regular heartbeats detect node failures quickly, triggering immediate message redistribution.
+This system ensures that the othernet can handle the intermittent connectivity patterns typical of end-user devices while maintaining the reliability guarantees expected from a store-and-forward network. The combination of redundant storage and dynamic discovery means messages won't be lost even if multiple nodes fail simultaneously.

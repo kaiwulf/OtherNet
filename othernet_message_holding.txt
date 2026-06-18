@@ -1,0 +1,482 @@
+# Othernet Message Holding and AppleTalk-Style Node Discovery
+
+## Message Holding System for Disconnected Nodes
+
+# Dedicated server nodes maintain high availability and act as message repositories
+# Similar to FidoNet's hub system but with dynamic failover capabilities
+
+struct HeldMessage {
+    messageId: uint64           # Unique message identifier
+    targetNode: OthernetAddress # Final destination
+    originalSender: OthernetAddress
+    
+    # Message content
+    priority: uint8            # CRASH, DIRECT, NORMAL, HOLD
+    messageType: uint16        # Email, chat, file, etc.
+    payload: bytes[]          # Actual message content
+    
+    # Timing and retry information
+    createdTime: uint64       # When message was first created
+    lastAttempt: uint64       # Last delivery attempt
+    nextAttempt: uint64       # When to try again
+    attemptCount: uint16      # Number of delivery attempts
+    maxAttempts: uint16       # Give up after this many attempts
+    
+    # Storage location tracking
+    holdingNode: OthernetAddress    # Which node is currently holding this
+    backupNodes: OthernetAddress[]  # Backup copies locations
+    
+    # Delivery status
+    status: MessageStatus      # QUEUED, ATTEMPTING, HELD, DELIVERED, EXPIRED
+    deliveryReceipt: bool     # Whether sender wants confirmation
+    
+    # TTL and expiration
+    expiresAt: uint64         # Message expires and gets deleted
+    hopsRemaining: uint8      # Prevent infinite forwarding
+}
+
+enum MessageStatus {
+    QUEUED,      # Ready for immediate delivery attempt
+    ATTEMPTING,  # Currently being delivered
+    HELD,        # Waiting for destination to come online
+    DELIVERED,   # Successfully delivered
+    EXPIRED,     # TTL exceeded, message deleted
+    FAILED       # Permanent delivery failure
+}
+
+## Holding Node Selection and Management
+
+class MessageHoldingSystem {
+    localHeldMessages: Map[uint64, HeldMessage]  # Messages we're holding
+    holdingNodeCache: Map[OthernetAddress, NodeCapability]  # Known holding nodes
+    nodePresenceTable: Map[OthernetAddress, NodePresence]   # Who's online
+    
+    function selectHoldingNode(targetNode, message):
+        # Priority order for holding node selection:
+        # 1. Target node's designated hub
+        # 2. Geographically closest high-uptime node
+        # 3. Least loaded available holding node
+        
+        # Check if target has a designated hub
+        hub = findDesignatedHub(targetNode)
+        if hub != null and isNodeCapable(hub, HOLDING_CAPABILITY):
+            return hub
+        
+        # Find closest high-uptime nodes
+        candidates = findNearbyHoldingNodes(targetNode)
+        
+        # Sort by load and reliability
+        candidates.sortBy(node => {
+            capability = holdingNodeCache[node]
+            return (capability.currentLoad / capability.maxCapacity) + 
+                   (1.0 - capability.reliability)
+        })
+        
+        # Select best candidate with backup options
+        primary = candidates[0]
+        backups = candidates[1:3]  # Up to 2 backup nodes
+        
+        return SelectionResult{
+            primary: primary,
+            backups: backups
+        }
+    
+    function storeMessage(message, holdingStrategy):
+        # Store message with redundancy
+        primary = holdingStrategy.primary
+        
+        # Store on primary holding node
+        success = sendHoldRequest(primary, message)
+        if not success:
+            # Try backup nodes
+            for backup in holdingStrategy.backups:
+                if sendHoldRequest(backup, message):
+                    primary = backup
+                    break
+            else:
+                return false  # All holding nodes failed
+        
+        # Store backup copies for redundancy
+        backupCount = 0
+        for backup in holdingStrategy.backups:
+            if backup != primary and sendBackupRequest(backup, message):
+                message.backupNodes.append(backup)
+                backupCount++
+                if backupCount >= 2:  # Sufficient redundancy
+                    break
+        
+        # Update local tracking
+        message.holdingNode = primary
+        message.status = HELD
+        localHeldMessages[message.messageId] = message
+        
+        return true
+    
+    function checkForDelivery(messageId):
+        message = localHeldMessages[messageId]
+        if message == null or message.status != HELD:
+            return
+        
+        # Check if target node is now online
+        presence = nodePresenceTable[message.targetNode]
+        if presence != null and presence.isOnline:
+            attemptDelivery(message)
+        elif currentTime() > message.nextAttempt:
+            # Periodic retry even if node appears offline
+            attemptDelivery(message)
+    
+    function attemptDelivery(message):
+        message.status = ATTEMPTING
+        message.attemptCount++
+        message.lastAttempt = currentTime()
+        
+        # Try direct delivery
+        success = deliverMessage(message.targetNode, message)
+        
+        if success:
+            message.status = DELIVERED
+            cleanupMessage(message.messageId)
+            
+            if message.deliveryReceipt:
+                sendDeliveryConfirmation(message.originalSender, message.messageId)
+        else:
+            # Delivery failed - calculate next retry
+            message.status = HELD
+            message.nextAttempt = calculateNextRetry(message)
+            
+            if message.attemptCount >= message.maxAttempts:
+                message.status = FAILED
+                notifyDeliveryFailure(message.originalSender, message.messageId)
+                cleanupMessage(message.messageId)
+    
+    function calculateNextRetry(message):
+        # Exponential backoff with jitter for failed deliveries
+        baseDelay = min(300 * (2 ^ message.attemptCount), 3600)  # Cap at 1 hour
+        jitter = random(0, baseDelay * 0.1)  # Add 10% jitter
+        return currentTime() + baseDelay + jitter
+}
+
+## AppleTalk-Style Node Discovery Protocol
+
+# Based on AppleTalk's Name Binding Protocol (NBP) and Zone Information Protocol (ZIP)
+# Adapted for othernet's hierarchical addressing and Internet transport
+
+struct NodePresence {
+    address: OthernetAddress
+    internetEndpoint: string    # Current IP:port
+    capabilities: NodeCapability
+    isOnline: bool
+    lastSeen: uint64
+    uptime: uint64             # How long node has been online
+    loadFactor: float          # Current CPU/memory/storage load
+}
+
+struct NodeCapability {
+    canHoldMessages: bool      # Can store messages for offline nodes
+    maxHoldCapacity: uint32   # Maximum messages can hold
+    currentLoad: uint32       # Current number of held messages
+    reliability: float        # Historical uptime percentage
+    bandwidth: uint32         # Available bandwidth
+    storageSpace: uint64      # Available storage in bytes
+    
+    # Service capabilities
+    supportedProtocols: uint32  # Bitmask of supported othernet protocols
+    serviceFlags: uint32       # What services this node provides
+}
+
+# Node Discovery Protocol Messages
+enum NDPMessageType {
+    PRESENCE_ANNOUNCEMENT,    # "I'm online at this location"
+    PRESENCE_QUERY,          # "Who's online in this realm/cluster?"
+    PRESENCE_RESPONSE,       # Response to query
+    CAPABILITY_UPDATE,       # Node's capabilities changed
+    GOODBYE,                 # "I'm going offline"
+    KEEPALIVE               # Periodic heartbeat
+}
+
+struct NDPMessage {
+    header: NDPHeader
+    payload: NDPPayload
+    signature: bytes[64]
+}
+
+struct NDPHeader {
+    version: uint8
+    messageType: NDPMessageType
+    flags: uint8
+    ttl: uint8                # How many hops this can travel
+    
+    originNode: OthernetAddress
+    timestamp: uint64
+    sequenceNumber: uint32
+    
+    # Scope control (like AppleTalk zones)
+    scope: DiscoveryScope
+}
+
+struct DiscoveryScope {
+    realm: uint16             # 0 = all realms, otherwise specific realm
+    cluster: uint16           # 0 = all clusters, otherwise specific cluster
+    maxHops: uint8           # Limit propagation distance
+}
+
+## Node Discovery Engine
+
+class NodeDiscoveryEngine {
+    presenceTable: Map[OthernetAddress, NodePresence]
+    lastAnnouncement: uint64
+    localCapabilities: NodeCapability
+    
+    function startNodeDiscovery():
+        # Send initial presence announcement
+        announcePresence()
+        
+        # Start periodic processes
+        schedulePeriodicAnnouncement()
+        schedulePresenceQueries()
+        scheduleTableMaintenance()
+    
+    function announcePresence():
+        announcement = NDPMessage{
+            header: NDPHeader{
+                version: NDP_VERSION,
+                messageType: PRESENCE_ANNOUNCEMENT,
+                flags: 0,
+                ttl: DEFAULT_ANNOUNCEMENT_TTL,
+                originNode: getLocalAddress(),
+                timestamp: currentTime(),
+                sequenceNumber: getNextSequence(),
+                scope: DiscoveryScope{
+                    realm: getLocalAddress().realm,
+                    cluster: getLocalAddress().cluster,
+                    maxHops: CLUSTER_SCOPE_HOPS
+                }
+            },
+            payload: PresencePayload{
+                internetEndpoint: getLocalInternetEndpoint(),
+                capabilities: localCapabilities,
+                uptime: getUptime()
+            }
+        }
+        
+        # Sign and broadcast the announcement
+        announcement.signature = signMessage(announcement)
+        broadcastAnnouncement(announcement)
+        
+        lastAnnouncement = currentTime()
+    
+    function queryForNodes(targetScope):
+        query = NDPMessage{
+            header: NDPHeader{
+                version: NDP_VERSION,
+                messageType: PRESENCE_QUERY,
+                flags: 0,
+                ttl: targetScope.maxHops,
+                originNode: getLocalAddress(),
+                timestamp: currentTime(),
+                sequenceNumber: getNextSequence(),
+                scope: targetScope
+            },
+            payload: QueryPayload{
+                requestedCapabilities: HOLDING_CAPABILITY  # What we're looking for
+            }
+        }
+        
+        query.signature = signMessage(query)
+        broadcastQuery(query)
+    
+    function processNDPMessage(message, receivedFrom):
+        # Validate message security
+        if not validateNDPMessage(message):
+            return
+        
+        # Update presence information
+        updatePresenceTable(message.header.originNode, message, receivedFrom)
+        
+        # Process based on message type
+        switch message.header.messageType:
+            case PRESENCE_ANNOUNCEMENT:
+                handlePresenceAnnouncement(message)
+            case PRESENCE_QUERY:
+                handlePresenceQuery(message, receivedFrom)
+            case PRESENCE_RESPONSE:
+                handlePresenceResponse(message)
+            case CAPABILITY_UPDATE:
+                handleCapabilityUpdate(message)
+            case GOODBYE:
+                handleGoodbye(message)
+            case KEEPALIVE:
+                handleKeepalive(message)
+    
+    function handlePresenceAnnouncement(message):
+        nodeAddr = message.header.originNode
+        payload = message.payload
+        
+        # Update our presence table
+        presence = NodePresence{
+            address: nodeAddr,
+            internetEndpoint: payload.internetEndpoint,
+            capabilities: payload.capabilities,
+            isOnline: true,
+            lastSeen: message.header.timestamp,
+            uptime: payload.uptime,
+            loadFactor: payload.capabilities.currentLoad / payload.capabilities.maxHoldCapacity
+        }
+        
+        presenceTable[nodeAddr] = presence
+        
+        # Check if we have messages waiting for this node
+        checkPendingMessages(nodeAddr)
+        
+        # Forward announcement if within scope and TTL
+        if shouldForwardAnnouncement(message):
+            forwardAnnouncement(message)
+    
+    function checkPendingMessages(nodeAddr):
+        # Check if we're holding messages for this node
+        for messageId, message in localHeldMessages:
+            if message.targetNode == nodeAddr and message.status == HELD:
+                # Node came online - trigger delivery attempt
+                scheduleImmediateDelivery(messageId)
+    
+    function handlePresenceQuery(message, receivedFrom):
+        query = message.payload
+        responses = []
+        
+        # Find nodes matching the query criteria
+        for addr, presence in presenceTable:
+            if matchesQueryCriteria(presence, query) and withinScope(addr, message.header.scope):
+                responses.append(presence)
+        
+        # Include ourselves if we match
+        if matchesQueryCriteria(getLocalPresence(), query):
+            responses.append(getLocalPresence())
+        
+        # Send response back to querier
+        if len(responses) > 0:
+            sendPresenceResponse(receivedFrom, responses, message.header.sequenceNumber)
+        
+        # Forward query if appropriate
+        if shouldForwardQuery(message):
+            forwardQuery(message, receivedFrom)
+    
+    function handleGoodbye(message):
+        nodeAddr = message.header.originNode
+        
+        # Mark node as offline
+        if nodeAddr in presenceTable:
+            presenceTable[nodeAddr].isOnline = false
+            presenceTable[nodeAddr].lastSeen = message.header.timestamp
+        
+        # If this node was holding messages for us, find alternatives
+        redistributeHeldMessages(nodeAddr)
+    
+    function redistributeHeldMessages(failedNode):
+        # Find messages that were being held by the failed node
+        affectedMessages = []
+        for messageId, message in localHeldMessages:
+            if message.holdingNode == failedNode:
+                affectedMessages.append(message)
+        
+        # Redistribute to backup nodes or find new holding nodes
+        for message in affectedMessages:
+            if len(message.backupNodes) > 0:
+                # Promote a backup to primary
+                newPrimary = message.backupNodes[0]
+                message.holdingNode = newPrimary
+                message.backupNodes.removeFirst()
+                
+                # Find additional backup
+                selection = selectHoldingNode(message.targetNode, message)
+                sendBackupRequest(selection.primary, message)
+            else:
+                # No backups available - find new holding node
+                selection = selectHoldingNode(message.targetNode, message)
+                transferMessage(message, selection)
+}
+
+## Periodic Maintenance and Optimization
+
+function periodicMaintenance():
+    now = currentTime()
+    
+    # Clean up stale presence entries
+    for addr, presence in presenceTable:
+        if now - presence.lastSeen > PRESENCE_TIMEOUT:
+            if presence.isOnline:
+                presence.isOnline = false
+                redistributeHeldMessages(addr)
+    
+    # Send periodic announcements
+    if now - lastAnnouncement > ANNOUNCEMENT_INTERVAL:
+        announcePresence()
+    
+    # Query for new nodes periodically
+    if shouldQueryForNodes():
+        queryForNodes(createOptimalQueryScope())
+    
+    # Retry failed message deliveries
+    for messageId, message in localHeldMessages:
+        if message.status == HELD and now >= message.nextAttempt:
+            checkForDelivery(messageId)
+    
+    # Rebalance message storage across holding nodes
+    rebalanceMessageLoad()
+
+function rebalanceMessageLoad():
+    # Find overloaded holding nodes
+    overloadedNodes = []
+    underloadedNodes = []
+    
+    for addr, presence in presenceTable:
+        if presence.capabilities.canHoldMessages and presence.isOnline:
+            loadRatio = presence.loadFactor
+            if loadRatio > HIGH_LOAD_THRESHOLD:
+                overloadedNodes.append(addr)
+            elif loadRatio < LOW_LOAD_THRESHOLD:
+                underloadedNodes.append(addr)
+    
+    # Migrate messages from overloaded to underloaded nodes
+    if len(overloadedNodes) > 0 and len(underloadedNodes) > 0:
+        for overloaded in overloadedNodes:
+            migrateMessages(overloaded, underloadedNodes)
+
+## Integration with Message Holding
+
+function deliverMessage(targetNode, message):
+    presence = presenceTable[targetNode]
+    
+    if presence == null or not presence.isOnline:
+        # Node not known to be online - attempt discovery
+        queryForSpecificNode(targetNode)
+        return false
+    
+    # Attempt direct delivery using current Internet endpoint
+    try:
+        result = sendDirectMessage(presence.internetEndpoint, message)
+        if result.success:
+            return true
+        elif result.nodeOffline:
+            # Mark node as offline and queue message
+            presence.isOnline = false
+            return false
+        else:
+            # Temporary failure - retry later
+            return false
+    except NetworkException:
+        # Network issue - assume node temporarily unreachable
+        return false
+
+## Configuration Constants
+
+const NDP_VERSION = 1
+const DEFAULT_ANNOUNCEMENT_TTL = 8
+const CLUSTER_SCOPE_HOPS = 4
+const ANNOUNCEMENT_INTERVAL = 300    # 5 minutes
+const PRESENCE_TIMEOUT = 900        # 15 minutes
+const HIGH_LOAD_THRESHOLD = 0.8     # 80% capacity
+const LOW_LOAD_THRESHOLD = 0.3      # 30% capacity
+
+const HOLDING_CAPABILITY = 0x01
+const ROUTING_CAPABILITY = 0x02
+const GATEWAY_CAPABILITY = 0x04
