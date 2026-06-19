@@ -2,13 +2,20 @@
 
 NAMESPACE := OtherNet
 LC_NAMESPACE := $(shell echo $(NAMESPACE) | tr 'A-Z' 'a-z')
+CC=gcc
 
 DOCKER=docker compose -f docker-compose.yml
 
 .PHONY: build up down logs shell clean test build-othernet up-othernet
 
+build: ini.h
+	$(CC) p2p_node.c ini.c -g -O0 -pthread -o test-bin/p2p_node0
+	$(CC) p2p_node.c ini.c -g -O0 -pthread -o test-bin/p2p_node1
+	$(CC) p2p_node.c ini.c -g -O0 -pthread -o test-bin/p2p_node2
+	$(CC) p2p_node.c ini.c -g -O0 -pthread -o test-bin/p2p_node3 
+
 # Basic P2P Network Commands
-build:
+docker-build:
 	docker-compose build
 
 up:

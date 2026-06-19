@@ -26,8 +26,8 @@ typedef struct {
 } p2perr;
 
 typedef struct {
-    char* ip;
-    char *network;
+    char ip[16];
+    char network[64];
     unsigned int port;
     unsigned int node_id;
 } p2pconfig;
@@ -36,10 +36,12 @@ static p2perr errmap[] = {
     {"envNoDocker", -3791, "no docker environment"},
     {"envParseIniFail", -2345, "failed to parse ini file"},
     {"envNoLoadIni", -2301, "failed to load ini file"},
-    {NULL, 0, NULL},
+    {"iniNumParamWrong", -1567, "wrong number of arguments"},
+    {"iniInitFail", -1001, "node initialization failed"},
     {"conNoPeers", 28, "no peers in the network"},
     {"conNoNet", 29, "no network connection"},
-    {"timeout", 30, "connection timeout"}
+    {"timeout", 30, "connection timeout"},
+    {NULL, 0, NULL}
 };
 
 typedef struct {
@@ -110,6 +112,9 @@ void print_peers();
 void cleanup();
 void signal_handler(int sig);
 p2perr* errlook(const char* name);
+int load_config(char * fn, p2pconfig *pconfig);
+static int handler(void *user, const char* section, const char *name, const char *value);
+void printE(int errnum, char *errid, char *errmsg);
 
 int main(int argc, char* argv[]) {
     printf("Starting P2P Node...\n");
@@ -123,15 +128,12 @@ int main(int argc, char* argv[]) {
     // strcpy(g_node.ip, "127.0.0.1");
     if(argc - 1 == 0) {
         parse_peer_addrs(getenv("PEER_ADDRESSES"));
-    } else if(argc - 1 == 1) {
+    } // else if(argc - 1 == 1) {
         /* pass filename of configuration file */
         /* will eventually store config files in ~/.othernet/config/node.ini */
         /* with a default configuration on install */
-        if(!load_config(argv[1])) {
-            perror("Failed to load configuration file\n");
-            exit(1);
-        }
-    }
+        
+    // }
     printf("Node %d init'd, listening on port %d\n",
         g_node.node_id, g_node.port);
     
@@ -549,8 +551,23 @@ void send_message_to_peer(peer_info_t* peer, message_t* msg) {
 void init_node(int argc, char* args[]) {
     printf("Starting up initialization...\n");
 
-    if(argc == 3) {
-        strncpy(g_node.ip, args[1], strlen(args[1]));
+
+    if(argc == 1) {
+        printf("load ini begin\n");
+        p2pconfig pconfig = {0};   // zero-initialize
+        if (load_config(args[1], &pconfig) < 0) {
+            fprintf(stderr, "Failed to load configuration file\n");
+            exit(1);
+        }
+        printf("load ini finish\n");
+
+        strncpy(g_node.ip, pconfig.ip, sizeof(pconfig.ip) - 1);
+        g_node.ip[sizeof(g_node.ip) - 1] = '\0';
+        g_node.port = pconfig.port;
+        g_node.node_id = pconfig.node_id;
+    }
+    else if(argc == 3) {
+        strncpy(g_node.ip, args[1], strlen(args[1]) - 1);
         g_node.port = atoi(args[2]);
         g_node.node_id = atoi(args[3]);
     } else if(argc == 0) {
@@ -558,7 +575,7 @@ void init_node(int argc, char* args[]) {
         printf("node id is %c \n", node_id);
         if(node_id == NULL) {
             p2perr* enverr = errlook("envNoDocker");
-            printf("Error #%d: %s; %s\n", enverr->errnum, enverr->errid, enverr->errmsg);
+            printE(enverr->errnum, enverr->errid, enverr->errmsg);
             exit(1);
         }
         // g_node.node_id = atoi(getenv("NODE_ID") ?: 0);
@@ -566,9 +583,10 @@ void init_node(int argc, char* args[]) {
         g_node.port = atoi(getenv("LISTEN_PORT") ?: 0);
         char* ip_env = getenv("NODE_IP");
         printf("Initializing docker mode...");
-        strncpy(g_node.ip, ip_env, strlen(ip_env));
+        strncpy(g_node.ip, ip_env, strlen(ip_env) - 1);
     } else {
-        printf("Wrong number of arguments\n");
+        p2perr* inierr = errlook("iniNumParamWrong");
+        printE(inierr->errnum, inierr->errid, inierr->errmsg);
         exit(1);
     }
 
@@ -652,29 +670,31 @@ p2perr* errlook(const char* name) {
     return NULL;
 }
 
-int load_config(char * fn) {
+int load_config(char * fn, p2pconfig *pconfig) {
 
-    p2pconfig pconfig;
+    // p2pconfig pconfig;
 
-    if(ini_parse(fn, handler, &pconfig) < 0 ) {
+    if(ini_parse(fn, handler, pconfig) < 0 ) {
         printf("Can't load %s", fn);
-        return 1;
+        return -1;
     }
-    printf("Config loaded from '%s': ip=%s, network=%s, port=%d, node_id=%d",
-        pconfig.ip, pconfig.network, pconfig.port, pconfig.node_id);
+    printf("Config loaded from '%s': ip=%s, network=%s, port=%d, node_id=%d\n", "p2pnode",
+        pconfig->ip, pconfig->network, pconfig->port, pconfig->node_id);
     return 0;
 }
 
-static int handler(void *user, const char* section, const int name, const int value) {
+static int handler(void *user, const char* section, const char *name, const char *value) {
 
-    p2pconfig* pconfig = (p2pconfig*)user 
+    p2pconfig* pconfig = (p2pconfig*)user;
 
     #define match(s, n) strcmp(section, s) == 0 && strcmp(name, n) == 0
     
-    if(match("ip", "address")) {
-        strncpy(pconfig->ip, value, sizeof(pconfig->ip));
-    } else if(match("network", "network")) {
-        strncpy(pconfig->network, value, sizeof(pconfig->network));
+    if(match("network", "network")) {
+        strncpy(pconfig->network, value, sizeof(pconfig->network) - 1);
+    } else if(match("ip", "address")) {
+        strncpy(pconfig->ip, value, sizeof(pconfig->ip) - 1);
+    } else if(match("port", "number")) {
+        pconfig->port = atoi(value);
     } else if(match("port", "port")) {
         pconfig->port = atoi(value);
     } else if(match("node", "id")) {
@@ -684,4 +704,8 @@ static int handler(void *user, const char* section, const int name, const int va
     }
 
     return 1;
+}
+
+void printE(int errnum, char *errid, char *errmsg) {
+    printf("Error #%d: %s; %s\n", errnum, errid, errmsg);
 }
